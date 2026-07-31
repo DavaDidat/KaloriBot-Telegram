@@ -1,6 +1,13 @@
 import sqlite3
-from datetime import date
+import json
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from config import DB_PATH
+
+
+def tanggal_hari_ini():
+    """Tanggal 'hari ini' berdasarkan zona waktu WIB, bukan jam server."""
+    return datetime.now(ZoneInfo("Asia/Jakarta")).date().isoformat()
 
 
 def get_conn():
@@ -33,6 +40,15 @@ def init_db():
             telegram_id INTEGER PRIMARY KEY,
             nama TEXT,
             added_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS daily_recommendations (
+            telegram_id INTEGER,
+            tanggal TEXT,
+            data TEXT,
+            PRIMARY KEY (telegram_id, tanggal)
         )
     """)
 
@@ -147,7 +163,7 @@ def add_food_log(telegram_id, nama_makanan, kalori, protein, karbo, lemak):
     cur.execute("""
         INSERT INTO food_logs (telegram_id, tanggal, nama_makanan, kalori, protein, karbo, lemak)
         VALUES (?, ?, ?, ?, ?, ?, ?)
-    """, (telegram_id, date.today().isoformat(), nama_makanan, kalori, protein, karbo, lemak))
+    """, (telegram_id, tanggal_hari_ini(), nama_makanan, kalori, protein, karbo, lemak))
     conn.commit()
     log_id = cur.lastrowid
     conn.close()
@@ -170,7 +186,7 @@ def get_today_logs(telegram_id):
     cur = conn.cursor()
     cur.execute("""
         SELECT * FROM food_logs WHERE telegram_id = ? AND tanggal = ? ORDER BY waktu ASC
-    """, (telegram_id, date.today().isoformat()))
+    """, (telegram_id, tanggal_hari_ini()))
     rows = cur.fetchall()
     conn.close()
     return [dict(r) for r in rows]
@@ -192,7 +208,7 @@ def add_weight_log(telegram_id, berat_kg):
     cur = conn.cursor()
     cur.execute("""
         INSERT INTO weight_logs (telegram_id, tanggal, berat_kg) VALUES (?, ?, ?)
-    """, (telegram_id, date.today().isoformat(), berat_kg))
+    """, (telegram_id, tanggal_hari_ini(), berat_kg))
     conn.commit()
     conn.close()
 
@@ -213,6 +229,32 @@ def delete_today_logs(telegram_id):
     cur = conn.cursor()
     cur.execute("""
         DELETE FROM food_logs WHERE telegram_id = ? AND tanggal = ?
-    """, (telegram_id, date.today().isoformat()))
+    """, (telegram_id, tanggal_hari_ini()))
+    conn.commit()
+    conn.close()
+
+
+def get_cached_recommendation(telegram_id, tanggal):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT data FROM daily_recommendations WHERE telegram_id = ? AND tanggal = ?",
+        (telegram_id, tanggal)
+    )
+    row = cur.fetchone()
+    conn.close()
+    if row:
+        return json.loads(row["data"])
+    return None
+
+
+def save_recommendation(telegram_id, tanggal, data_dict):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO daily_recommendations (telegram_id, tanggal, data)
+        VALUES (?, ?, ?)
+        ON CONFLICT(telegram_id, tanggal) DO UPDATE SET data=excluded.data
+    """, (telegram_id, tanggal, json.dumps(data_dict)))
     conn.commit()
     conn.close()

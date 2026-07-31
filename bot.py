@@ -15,6 +15,7 @@ from config import TELEGRAM_BOT_TOKEN, TELEGRAM_PROXY, ALLOWED_USER_IDS, ADMIN_U
 import db
 import calorie_calc
 import vision
+import rekomendasi
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -541,6 +542,94 @@ async def hari_ini(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(build_pesan_hari_ini(update.effective_user.id))
 
 
+def build_pesan_rekomendasi(data, profile):
+    target_label = {
+        "defisit": "Turun berat badan (defisit)",
+        "maintenance": "Pertahankan berat (maintenance)",
+        "bulking": "Naik berat badan (bulking)",
+    }.get(profile["target"], profile["target"])
+
+    def format_item(item, emoji):
+        nama = item.get("nama", "Menu")
+        return (
+            f"{emoji} {nama} ({item.get('porsi', '')})\n"
+            f"   🔥 {item.get('kalori', 0):.0f} kkal | "
+            f"🥩 {item.get('protein_g', 0):.0f}g | "
+            f"🍚 {item.get('karbo_g', 0):.0f}g | "
+            f"🧈 {item.get('lemak_g', 0):.0f}g\n"
+        )
+
+    sarapan = data.get("sarapan", {})
+    makan_siang = data.get("makan_siang", {})
+    makan_malam = data.get("makan_malam", {})
+
+    total_kalori = (
+        sarapan.get("kalori", 0)
+        + makan_siang.get("kalori", 0)
+        + makan_malam.get("kalori", 0)
+    )
+
+    pesan = f"🍽️ Rekomendasi Menu Hari Ini\nTarget: {target_label}\n\n"
+    pesan += "☀️ Sarapan\n" + format_item(sarapan, "🍳") + "\n"
+    pesan += "🌤️ Makan Siang\n" + format_item(makan_siang, "🍛") + "\n"
+    pesan += "🌙 Makan Malam\n" + format_item(makan_malam, "🍲") + "\n"
+
+    if data.get("camilan"):
+        pesan += "🍪 Camilan (opsional)\n"
+        for c in data["camilan"]:
+            pesan += format_item(c, "•")
+        pesan += "\n"
+
+    pesan += f"📊 Total menu utama: ~{total_kalori:.0f} kkal (target: {profile['target_kalori']:.0f} kkal)\n"
+
+    if data.get("catatan"):
+        pesan += f"\n💡 {data['catatan']}"
+
+    return pesan
+
+
+async def kirim_rekomendasi(telegram_id, message, context: ContextTypes.DEFAULT_TYPE):
+    profile = db.get_user_profile(telegram_id)
+
+    if not profile:
+        await message.reply_text("Kamu belum setup profil. Ketik /profil dulu ya.")
+        return
+
+    tanggal = db.tanggal_hari_ini()
+    cached = db.get_cached_recommendation(telegram_id, tanggal)
+
+    # Cache cuma dipakai kalau target profil SEKARANG masih sama kayak pas cache dibuat
+    if cached and cached.get("_target") == profile["target"]:
+        await message.reply_text(build_pesan_rekomendasi(cached, profile))
+        return
+
+    await message.reply_text("Lagi nyusun rekomendasi menu buat hari ini... ⏳")
+
+    try:
+        hasil = await asyncio.wait_for(
+            asyncio.to_thread(
+                rekomendasi.generate_rekomendasi,
+                profile["target"], profile["target_kalori"], tanggal
+            ),
+            timeout=45,
+        )
+    except asyncio.TimeoutError:
+        await message.reply_text("⏱️ AI-nya lagi lambat, coba lagi beberapa saat lagi ya.")
+        return
+
+    if not hasil:
+        await message.reply_text("Maaf, gagal nyusun rekomendasi buat sekarang. Coba lagi nanti ya.")
+        return
+
+    hasil["_target"] = profile["target"]  # ditandai buat validasi cache berikutnya
+    db.save_recommendation(telegram_id, tanggal, hasil)
+    await message.reply_text(build_pesan_rekomendasi(hasil, profile))
+
+
+async def rekomendasi_makanan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await kirim_rekomendasi(update.effective_user.id, update.message, context)
+
+
 async def update_berat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     telegram_id = update.effective_user.id
     profile = db.get_user_profile(telegram_id)
@@ -606,6 +695,7 @@ async def menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📋 *Setup Profil* — isi data diri buat hitung TDEE & target kalori\n"
         "👤 *Lihat Profil* — cek data & target kamu saat ini\n"
         "📊 *Kalori Hari Ini* — rekap makanan & sisa kalori hari ini\n"
+        "🍽️ *Rekomendasi Menu* — menu makan hari ini sesuai target kamu (beda tiap hari)\n"
         "📈 *Riwayat Berat* — pantau progress berat badan\n"
         "🗑️ *Reset Hari Ini* — hapus log makanan hari ini\n\n"
         "Plus otomatis: reminder tiap jam 20:00 WIB kalau kalori udah/belum tercukupi.\n\n"
@@ -616,6 +706,7 @@ async def menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("📋 Setup / Update Profil", callback_data="menu:profil")],
         [InlineKeyboardButton("👤 Lihat Profil", callback_data="menu:lihatprofil")],
         [InlineKeyboardButton("📊 Kalori Hari Ini", callback_data="menu:hariini")],
+        [InlineKeyboardButton("🍽️ Rekomendasi Menu", callback_data="menu:rekomendasi")],
         [InlineKeyboardButton("📈 Riwayat Berat", callback_data="menu:riwayat")],
         [InlineKeyboardButton("🗑️ Reset Hari Ini", callback_data="menu:reset")],
         [InlineKeyboardButton("❓ Bantuan Lengkap", callback_data="menu:help")],
@@ -640,6 +731,8 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text(build_pesan_hari_ini(telegram_id))
     elif action == "riwayat":
         await query.message.reply_text(build_pesan_riwayat(telegram_id))
+    elif action == "rekomendasi":
+        await kirim_rekomendasi(telegram_id, query.message, context)
     elif action == "reset":
         db.delete_today_logs(telegram_id)
         await query.message.reply_text("🗑️ Semua log makanan hari ini sudah dihapus. Total kalori hari ini reset ke 0.")
@@ -653,6 +746,7 @@ TEKS_HELP = (
     "/profil - Setup atau update profil\n"
     "/lihatprofil - Lihat data profil & target kalori kamu saat ini\n"
     "/hariini - Lihat total kalori hari ini\n"
+    "/rekomendasi - Rekomendasi menu makan hari ini sesuai target kamu\n"
     "/berat <angka> - Update berat badan, contoh: /berat 69.5\n"
     "/riwayat - Lihat riwayat berat badan\n"
     "/resethariini - Hapus semua log makanan hari ini (buat reset kalau lagi testing)\n\n"
@@ -721,6 +815,7 @@ async def post_init(app: Application):
         BotCommand("profil", "Setup atau update profil"),
         BotCommand("lihatprofil", "Lihat profil & target kamu"),
         BotCommand("hariini", "Lihat total kalori hari ini"),
+        BotCommand("rekomendasi", "Rekomendasi menu makan hari ini"),
         BotCommand("berat", "Update berat badan"),
         BotCommand("riwayat", "Lihat riwayat berat badan"),
         BotCommand("resethariini", "Hapus log makanan hari ini"),
@@ -774,6 +869,7 @@ def main():
     app.add_handler(profil_conv)
     app.add_handler(CommandHandler("lihatprofil", lihat_profil))
     app.add_handler(CommandHandler("hariini", hari_ini))
+    app.add_handler(CommandHandler("rekomendasi", rekomendasi_makanan))
     app.add_handler(CommandHandler("berat", update_berat))
     app.add_handler(CommandHandler("riwayat", riwayat))
     app.add_handler(CommandHandler("resethariini", reset_hari_ini))
